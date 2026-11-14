@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""llm-local - the local performer: DeepSeek-V4-Pro-Qwen3.5-9B (heretic, i1-Q4_K_M) on llama.cpp.
+
+  llm-local ask [-s SYSTEM] [--max N] "<prompt>"   text in, text out (prompt may also come on stdin)
+  llm-local start | stop | status                  manage the llama-server on 127.0.0.1:8080
+  llm-local --available                            exit 0 if it can serve now (running, or startable)
+
+Free, offline, private, no quota. 9B model, 16K context, ~16 tok/s on this Air (M-series, 16 GB).
+`ask` starts the server on demand (~10 s from cache) and leaves it running; `stop` frees ~6 GB RAM.
+Every call is logged to ~/.agents/state/delegation-cost.tsv with its token count.
+"""
+import json, os, re, shutil, subprocess, sys, time, urllib.request
+
+HOME = os.path.expanduser("~")
+PORT = int(os.environ.get("LLM_LOCAL_PORT", "8080"))
+BASE = f"http://127.0.0.1:{PORT}"
+MODEL = "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-i1-GGUF:i1-Q4_K_M"
+CACHE = f"{HOME}/.cache/huggingface/hub/models--mradermacher--DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-i1-GGUF"
+LOG = f"{HOME}/FreeLLM-run/logs/deepseek-heretic.log"
+STATE = f"{HOME}/.agents/state"
+BIN = shutil.which("llama-server") or "/opt/homebrew/bin/llama-server"
+
+
+def healthy():
+    try:
+        with urllib.request.urlopen(BASE + "/health", timeout=2) as r:
+            return b"ok" in r.read()
+    except Exception:
+        return False
+
+
+def start(wait=120):
+    if healthy():
+        return True
+    if not os.path.exists(BIN):
+        sys.exit("llm-local: llama-server not installed (brew install llama.cpp)")
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    subprocess.Popen([BIN, "-hf", MODEL, "--jinja", "-ngl", "99", "-c", "16384",
+                      "--host", "127.0.0.1", "--port", str(PORT)],
+                     stdout=open(LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(wait):
+        if healthy():
+            return True
+        time.sleep(1)
+    sys.exit(f"llm-local: server did not come up in {wait}s - see {LOG}")
+
+
+def stop():
+    subprocess.run(["pkill", "-f", "llama-server.*DeepSeek-V4-Pro-Qwen3.5-9B"], check=False)
+    print("stopped")
+
+
+def log_cost(tokens, prompt):
+    path = f"{STATE}/delegation-cost.tsv"
+    os.makedirs(STATE, exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, "a") as f:
+        if new:
+            f.write("when\tagent\ttokens\tprompt\n")
+        p = re.sub(r"[\t\n]", " ", prompt)[:70]
+        f.write(f"{time.strftime('%F %T')}\tlocal\t{tokens}\t{p}\n")
+
+
+def ask(prompt, system=None, max_tokens=4096):
+    start()
+    msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+    body = json.dumps({"messages": msgs, "max_tokens": max_tokens, "temperature": 0.6}).encode()
+    req = urllib.request.Request(BASE + "/v1/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=900) as r:
+        d = json.load(r)
+    msg = d["choices"][0]["message"]
+    text = re.sub(r"<think>.*?</think>\s*", "", msg.get("content") or "", flags=re.S).strip()
+    log_cost((d.get("usage") or {}).get("total_tokens", "?"), prompt)
+    if not text:
+        sys.exit("llm-local: empty answer (ran out of tokens while thinking? raise --max)")
+    print(text)
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a.pop(0) if a else "status"
+    if cmd == "--available":
+        sys.exit(0 if healthy() or (os.path.exists(BIN) and os.path.isdir(CACHE)) else 1)
+    if cmd == "start":
+        start(); print(f"running on {BASE}")
+    elif cmd == "stop":
+        stop()
+    elif cmd == "status":
+        print(f"{'running' if healthy() else 'stopped'}  {BASE}  model={MODEL.split('/')[1]}")
+    elif cmd == "ask":
+        system, mx = None, 4096
+        while a and a[0] in ("-s", "--max"):
+            flag = a.pop(0); val = a.pop(0)
+            if flag == "-s": system = val
+            else: mx = int(val)
+        prompt = " ".join(a).strip() or sys.stdin.read().strip()
+        if not prompt:
+            sys.exit(__doc__)
+        ask(prompt, system, mx)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+state/
+bus/
+profile/
+backups/
+skills/
+__pycache__/
+.DS_Store

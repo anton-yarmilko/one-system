@@ -1,0 +1,52 @@
+# Hermes optional-skills promoted into the shared registry, so Codex and
+# Claude get them too. Picked to match the work actually on this machine:
+# dev tooling, OSINT and security, homelab/devops, research, MCP, local models.
+# Everything else in optional-skills stays where it is — Hermes can still
+# install it on demand with `hermes skills install <name>`.
+
+# --- software development
+ast-grep
+code-wiki
+rest-graphql-debug
+subagent-driven-development
+
+# --- devops / homelab
+docker-management
+pinggy-tunnel
+watchers
+
+# --- research and OSINT
+domain-intel
+osint-investigation
+duckduckgo-search
+searxng-search
+rss-feeds
+scrapling
+parallel-cli
+qmd
+
+# --- security (defensive)
+sherlock
+oss-forensics
+unbroker
+
+# --- MCP
+fastmcp
+mcporter
+
+# --- local models
+huggingface-hub
+llama-cpp
+obliteratus                    # open-weight refusal ablation (diff-in-means); model surgery on weights you own
+
+# --- web
+publish-site
+har-derived-api-client
+
+# --- visual thinking
+excalidraw
+sketch
+
+# --- decisions
+decision-questionnaire
+one-three-one-rule

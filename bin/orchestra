@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""orchestra - Anton's agent orchestra: one task, played section by section, in a fixed order.
+
+  orchestra run "<task>" [-C REPO] [--preset full|code|design|fix|auto] [--only a,b] [--skip a,b]
+                         [--loops N] [--force role=engine,...] [--dry]
+  orchestra roles                  the line-up, in playing order, with the engine each would get now
+  orchestra gen                    regenerate ~/.claude/agents/orch-*.md and ~/.codex/agents/orch-*.toml
+  orchestra status [-C REPO]       last runs in REPO and their verdicts
+
+Order (the score):  trend-scout -> architect -> designer -> coder <-> reviewer -> tester -> security -> scribe
+Roles live in ~/.agents/orchestra/roles/<role>.md (frontmatter + instructions). Each role lists
+engines in preference order; the first engine that is installed, signed in and has quota wins:
+  codex / claude    dropped below 15% left in any window   (agents-limits)
+  gemini            needs a Google sign-in (free tier)    hermes  always local
+  or:*:free         dropped when 0 free OpenRouter requests are left today
+  or:<paid>, *@<m>  dropped below $0.50 OpenRouter credits
+The reviewer is always a different engine family than the coder. A CHANGES verdict sends the
+coder back with the findings (default 2 loops). Every stage writes
+<repo>/.orchestra/runs/<run-id>/NN-<role>.md; the folder is git-excluded.
+"""
+import argparse, datetime, json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / ".agents"
+ROLES_DIR = ROOT / "orchestra" / "roles"
+ASK = ROOT / "bin" / "ask.sh"
+NODE = HOME / ".local" / "bin" / "node"
+MIN_LEFT = 15
+
+PRESETS = {
+    "full":   ["trend-scout", "architect", "designer", "coder", "reviewer", "tester", "security", "scribe"],
+    "code":   ["architect", "coder", "reviewer", "tester", "scribe"],
+    "design": ["trend-scout", "designer", "reviewer", "scribe"],
+    "fix":    ["coder", "reviewer", "tester", "scribe"],
+}
+UI_WORDS = r"\b(ui|ux|design|screen|layout|landing|page|app|onboarding|theme|style|дизайн|екран|інтерфейс|сторінк|лендінг|застосун|додаток)"
+SEC_WORDS = r"\b(auth|login|token|payment|password|oauth|api key|secret|personal data|deps?|dependenc|оплат|пароль|авторизац|токен)"
+
+
+# ---------- roles ----------
+def parse_role(path):
+    text = path.read_text(encoding="utf-8")
+    m = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.S)
+    meta, body = {}, text
+    if m:
+        body = m.group(2).strip()
+        for line in m.group(1).splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip()] = v.strip()
+    meta["engines"] = [e.strip() for e in meta.get("engines", "claude").split(",") if e.strip()]
+    meta["order"] = int(meta.get("order", 50))
+    meta["readonly"] = meta.get("readonly", "false").lower() == "true"
+    meta["body"] = body
+    meta.setdefault("name", path.stem)
+    return meta
+
+
+def load_roles():
+    roles = {r["name"]: r for r in (parse_role(p) for p in ROLES_DIR.glob("*.md"))}
+    return dict(sorted(roles.items(), key=lambda kv: kv[1]["order"]))
+
+
+# ---------- engines ----------
+_LIM = None
+
+
+def limits():
+    global _LIM
+    if _LIM is None:
+        try:
+            out = subprocess.check_output([str(NODE), str(ROOT / "bin" / "agents-limits.mjs"), "--json"],
+                                          text=True, timeout=40, stderr=subprocess.DEVNULL)
+            _LIM = json.loads(out)
+        except Exception:
+            _LIM = {}
+    return _LIM
+
+
+def family(engine):
+    """codex@x -> codex, or:a/b -> or, claude -> claude"""
+    return engine.split("@")[0].split(":")[0]
+
+
+def window_left(agent):
+    wins = (limits().get(agent) or {}).get("windows") or {}
+    vals = [w.get("left", 100) for w in wins.values() if not w.get("reset_passed")]
+    return min(vals or [100])
+
+
+def available(engine):
+    """(ok, reason)"""
+    fam = family(engine)
+    o = limits().get("openrouter") or {}
+    paid_or = "@" in engine or (fam == "or" and not engine.endswith(":free") and engine != "or:openrouter/free")
+    if paid_or and o.get("credits_left") is not None and o["credits_left"] < 0.5:
+        return False, f"OpenRouter credits ${o['credits_left']:.2f}"
+    if fam == "or":
+        if o.get("free_left") is not None and o["free_left"] <= 0 and not paid_or:
+            return False, "no free OpenRouter requests left today"
+        return True, "openrouter"
+    if fam == "codex":
+        if not any(Path(p).exists() for p in ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+                                                str(HOME / ".npm-global/bin/codex")]) and not shutil.which("codex"):
+            return False, "not installed"
+        left = window_left("codex")
+        return (left >= MIN_LEFT, f"{left}% left")
+    if fam == "claude":
+        if not shutil.which("claude"):
+            return False, "not installed"
+        left = window_left("claude")
+        return (left >= MIN_LEFT, f"{left}% left")
+    if fam == "gemini":
+        if not shutil.which("gemini"):
+            return False, "not installed"
+        if os.environ.get("GEMINI_API_KEY") or subprocess.run(
+                ["security", "find-generic-password", "-s", "gemini", "-a", "key"], capture_output=True).returncode == 0:
+            return True, "API key, free tier"
+        return False, "no Gemini API key in Keychain"
+    if fam == "hermes":
+        return (bool(shutil.which("hermes")), "local")
+    if fam == "local":   # llama.cpp 9B on this Mac: free, offline, no quota
+        ok = subprocess.run([str(ROOT / "bin" / "llm-local"), "--available"], capture_output=True).returncode == 0
+        return (ok, "local 9B, free" if ok else "llama-server or model missing")
+    return False, "unknown engine"
+
+
+DEAD = set()   # engines that failed with "not signed in" (rc=3) during this run
+
+
+def pick(role, avoid_family=None, forced=None):
+    if forced and forced not in DEAD:
+        return forced, "forced"
+    tried = []
+    for e in role["engines"]:
+        if e in DEAD:
+            tried.append(f"{e}: failed earlier in this run")
+            continue
+        if avoid_family and family(e) == avoid_family:
+            tried.append(f"{e}: same family as coder")
+            continue
+        ok, why = available(e)
+        if ok:
+            return e, why
+        tried.append(f"{e}: {why}")
+    return None, "; ".join(tried)
+
+
+# ---------- gen: native subagents for every harness (user level = every project) ----------
+SESSION_NOTE = ("\n\nWhen you are spawned as a subagent inside a session (not by the `orchestra` runner) "
+                "there is no output path: return the report as your final message. Read the shared contract "
+                "in ~/.agents/AGENTS.md and the repo's .agents/PROJECT-SKILLS.md if present.")
+GEN_MARK = "generated by ~/.agents/bin/orchestra gen - edit ~/.agents/orchestra/roles/ instead"
+
+
+def gen(quiet=False):
+    roles = load_roles()
+    cdir, xdir = HOME / ".claude" / "agents", HOME / ".codex" / "agents"
+    cdir.mkdir(parents=True, exist_ok=True)
+    xdir.mkdir(parents=True, exist_ok=True)
+    keep = set()
+    for r in roles.values():
+        n = f"orch-{r['name']}"
+        keep.add(n)
+        ro = "\nYou are READ-ONLY: never modify source files." if r["readonly"] else ""
+        body = r["body"] + ro + SESSION_NOTE
+        (cdir / f"{n}.md").write_text(
+            f"---\nname: {n}\ndescription: Orchestra {r['name']} (step {r['order']}). {r['description']}\n"
+            f"tools: {r.get('claude_tools', 'Read, Grep, Glob')}\nmodel: {r.get('claude_model', 'inherit')}\n---\n"
+            f"<!-- {GEN_MARK} -->\n{body}\n", encoding="utf-8")
+        (xdir / f"{n}.toml").write_text(
+            f"# {GEN_MARK}\nname = {json.dumps(n)}\n"
+            f"description = {json.dumps('Orchestra ' + r['name'] + ' (step ' + str(r['order']) + '). ' + r['description'])}\n"
+            f"model_reasoning_effort = {json.dumps(r.get('codex_effort', 'medium'))}\n"
+            f"developer_instructions = '''\n{body}\n'''\n", encoding="utf-8")
+    # drop generated files whose role was deleted; never touch hand-written agents
+    for d, ext in ((cdir, ".md"), (xdir, ".toml")):
+        for f in d.glob(f"orch-*{ext}"):
+            if f.stem not in keep and GEN_MARK in f.read_text(encoding="utf-8", errors="ignore"):
+                f.unlink()
+    if not quiet:
+        print(f"gen: {len(roles)} roles -> {cdir} and {xdir}")
+
+
+def cmd_roles(_):
+    roles = load_roles()
+    coder_e, _w = pick(roles["coder"]) if "coder" in roles else (None, "")
+    print(f"{'#':>3}  {'ROLE':<12} {'ENGINE NOW':<44} PREFERENCE")
+    for r in roles.values():
+        avoid = family(coder_e) if r["name"] == "reviewer" and coder_e else None
+        e, why = pick(r, avoid)
+        print(f"{r['order']:>3}  {r['name']:<12} {(e or 'NONE') + '  (' + why[:28] + ')':<44} {', '.join(r['engines'])}")
+
+
+# ---------- run ----------
+def sh(args, cwd, **kw):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, **kw)
+
+
+def git_state(repo):
+    r = sh(["git", "status", "--porcelain"], repo)
+    return r.stdout if r.returncode == 0 else None
+
+
+def choose_stages(task, preset, only, skip):
+    if only:
+        stages = [s.strip() for s in only.split(",") if s.strip()]
+    else:
+        ui = re.search(UI_WORDS, task, re.I) is not None
+        sec = re.search(SEC_WORDS, task, re.I) is not None
+        if preset == "auto":
+            preset = "full" if ui else "code"
+        stages = list(PRESETS[preset])
+        if preset == "full" and not sec:
+            stages.remove("security")
+        if preset == "code" and sec:
+            stages.insert(stages.index("scribe"), "security")
+    skip = {s.strip() for s in (skip or "").split(",") if s.strip()}
+    return [s for s in stages if s not in skip]
+
+
+def build_prompt(role, task, repo, inputs, engine, extra=""):
+    head = (f"# ORCHESTRA STAGE: {role['name'].upper()}\n\n{role['body']}\n\n"
+            f"## Task (from Anton)\n{task}\n\n## Repository\n{repo}\n")
+    if extra:
+        head += f"\n## Note from the conductor\n{extra}\n"
+    if family(engine) in ("or", "local"):   # bare model, no file access: inline what came before
+        small = family(engine) == "local"   # 16K-token window: keep the inlined context tight
+        parts, budget = [], (10000 if small else 24000)
+        for p in reversed(inputs):
+            txt = Path(p).read_text(encoding="utf-8", errors="ignore")[-(4000 if small else 8000):]
+            if budget - len(txt) < 0:
+                break
+            budget -= len(txt)
+            parts.insert(0, f"### {Path(p).name}\n{txt}")
+        if parts:
+            head += "\n## Earlier stages\n" + "\n\n".join(parts) + "\n"
+        diff = repo_diff(repo, 12000 if small else 20000)
+        if diff:
+            head += ("\n## Current changes in the repo (you cannot open files - this IS the code to judge)\n"
+                     "You have NO shell: never claim you ran a command or show invented output. Where a step "
+                     "says run something, write the command for a human to run instead.\n"
+                     f"```diff\n{diff}\n```\n")
+    elif inputs:
+        head += "\n## Earlier stages - read these files first\n" + "\n".join(f"- {p}" for p in inputs) + "\n"
+    head += ("\n## Output\nYour FINAL message is saved verbatim as this stage's report and handed to the next "
+             "stage. Make it the report itself, in the shape described above - no preamble.\n")
+    return head
+
+
+def repo_diff(repo, limit=20000):
+    d = sh(["git", "diff", "HEAD"], repo).stdout
+    for f in sh(["git", "ls-files", "--others", "--exclude-standard"], repo).stdout.split():
+        try:
+            body = (Path(repo) / f).read_text(encoding="utf-8")[:4000]
+        except Exception:
+            continue
+        d += f"\n--- /dev/null\n+++ b/{f} (new file)\n" + "".join("+" + l + "\n" for l in body.splitlines())
+    return d[:limit]
+
+
+def engine_env(role, engine, last_file):
+    env = dict(os.environ)
+    fam = family(engine)
+    if fam == "codex":
+        env["ASK_CODEX_LAST"] = str(last_file)
+        env["ASK_CODEX_EFFORT"] = role.get("codex_effort", "medium")
+        if role["readonly"]:
+            env["ASK_CODEX_SANDBOX"] = "read-only"
+    elif fam == "claude":
+        env["ASK_CLAUDE_MODE"] = "bypassPermissions"
+        if "@" not in engine:
+            env["ASK_CLAUDE_MODEL"] = role.get("claude_model", "sonnet")
+    elif fam == "gemini":
+        env["ASK_GEMINI_MODE"] = "yolo"
+    return env
+
+
+def play(role, task, repo, run_dir, n, inputs, log, avoid_family=None, forced=None, extra="", tag=""):
+    """Run one stage, falling through the role's engines until one produces a report."""
+    out = run_dir / f"{n:02d}-{role['name']}{tag}.md"
+    skip = set()
+    while True:
+        r2 = dict(role, engines=[e for e in role["engines"] if e not in skip])
+        engine, why = pick(r2, avoid_family, forced)
+        if not engine:
+            out.write_text(f"STAGE SKIPPED - no engine available: {why}\n", encoding="utf-8")
+            log(f"  {role['name']:<12} SKIPPED ({why})")
+            return out, None
+        log(f"  {role['name']:<12} -> {engine}  ({why})")
+        last = run_dir / f".{n:02d}-{role['name']}{tag}.last"
+        before = git_state(repo) if role["readonly"] else None
+        prompt = build_prompt(role, task, repo, inputs, engine, extra)
+        (run_dir / f".{n:02d}-{role['name']}{tag}.prompt").write_text(prompt, encoding="utf-8")
+        try:
+            p = subprocess.run([str(ASK), engine, prompt], cwd=repo, env=engine_env(role, engine, last),
+                               capture_output=True, text=True, timeout=60 * 60)
+            rc, stdout = p.returncode, p.stdout
+        except subprocess.TimeoutExpired:
+            rc, stdout = 124, ""
+        report = last.read_text(encoding="utf-8", errors="ignore").strip() if last.exists() else ""
+        report = report or "\n".join(l for l in stdout.splitlines() if not l.startswith("[or] ")).strip()
+        if rc == 0 and len(report) > 40:
+            if before is not None and git_state(repo) != before:
+                report += "\n\n> WARNING (conductor): this read-only stage changed files in the repo - check `git status`.\n"
+            out.write_text(f"<!-- engine: {engine} -->\n{report}\n", encoding="utf-8")
+            return out, engine
+        if rc == 3:
+            DEAD.add(engine)
+            log(f"  {role['name']:<12} {engine} is not signed in - skipped for the rest of this run")
+        log(f"  {role['name']:<12} {engine} failed (rc={rc}); trying the next engine")
+        skip.add(engine)
+        forced = None
+
+
+def verdict(path, key):
+    m = re.findall(rf"{key}:\s*([A-Z]+)", Path(path).read_text(encoding="utf-8", errors="ignore"))
+    return m[-1] if m else "?"
+
+
+def cmd_run(a):
+    roles = load_roles()
+    repo = Path(a.C).expanduser().resolve()
+    task = a.task.strip()
+    stages = choose_stages(task, a.preset, a.only, a.skip)
+    unknown = [s for s in stages if s not in roles]
+    if unknown:
+        sys.exit(f"orchestra: unknown role(s): {', '.join(unknown)} (see: orchestra roles)")
+    forced = dict(kv.split("=", 1) for kv in (a.force or "").split(",") if "=" in kv)
+
+    if a.dry:
+        print(f"repo: {repo}\nstages: {' -> '.join(stages)}")
+        coder_fam = None
+        for s in stages:
+            e, why = pick(roles[s], coder_fam if s == "reviewer" else None, forced.get(s))
+            if s == "coder" and e:
+                coder_fam = family(e)
+            print(f"  {s:<12} {e or 'NONE'}  ({why})")
+        return
+
+    slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:40].strip("-") or "task"
+    run_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + slug
+    run_dir = repo / ".orchestra" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    excl = repo / ".git" / "info" / "exclude"
+    if excl.parent.is_dir() and ".orchestra/" not in (excl.read_text() if excl.exists() else ""):
+        with excl.open("a") as f:
+            f.write("\n.orchestra/\n")
+    (run_dir / "TASK.md").write_text(f"# Task\n{task}\n\nstages: {' -> '.join(stages)}\n", encoding="utf-8")
+    logf = (run_dir / "run.log").open("a", encoding="utf-8")
+
+    def log(msg):
+        line = f"{datetime.datetime.now():%H:%M:%S} {msg}"
+        print(line, flush=True)
+        logf.write(line + "\n")
+        logf.flush()
+
+    log(f"orchestra run {run_id}\n  repo   {repo}\n  score  {' -> '.join(stages)}")
+    inputs, n, coder_fam, results = [], 0, None, []
+    i = 0
+    while i < len(stages):
+        s = stages[i]
+        n += 1
+        avoid = coder_fam if s == "reviewer" else None
+        out, eng = play(roles[s], task, repo, run_dir, n, inputs, log, avoid, forced.get(s))
+        inputs.append(str(out))
+        results.append((s, eng, out))
+        if s == "coder" and eng:
+            coder_fam = family(eng)
+        if s == "reviewer" and eng and "coder" in roles:
+            loop = 0
+            while verdict(out, "VERDICT") == "CHANGES" and loop < a.loops:
+                loop += 1
+                log(f"  reviewer asked for changes - round {loop + 1}")
+                n += 1
+                cout, ceng = play(roles["coder"], task, repo, run_dir, n, inputs, log, forced=forced.get("coder"),
+                                  extra=f"Review round {loop + 1}: fix every MUST finding in {out}.", tag=f"-r{loop + 1}")
+                inputs.append(str(cout))
+                results.append(("coder", ceng, cout))
+                n += 1
+                out, eng = play(roles["reviewer"], task, repo, run_dir, n, inputs, log,
+                                family(ceng) if ceng else coder_fam, forced.get("reviewer"), tag=f"-r{loop + 1}")
+                inputs.append(str(out))
+                results.append(("reviewer", eng, out))
+        i += 1
+
+    summary = ["", "== result =="]
+    for s, eng, out in results:
+        v = {"reviewer": verdict(out, "VERDICT"), "tester": verdict(out, "QA"),
+             "security": verdict(out, "SECURITY")}.get(s, "")
+        summary.append(f"  {s:<12} {eng or 'skipped':<44} {v:<8} {out.name}")
+    summary.append(f"  reports: {run_dir}")
+    log("\n".join(summary))
+    bus = ROOT / "bus" / "TASKS.md"
+    if bus.exists():
+        with bus.open("a") as f:
+            f.write(f"{datetime.date.today()} | orchestra | {task[:80]} | done -> {run_dir}\n")
+    final = [r for r in results if r[0] == "scribe"]
+    if final:
+        print("\n" + Path(final[-1][2]).read_text(encoding="utf-8", errors="ignore"))
+
+
+def cmd_status(a):
+    base = Path(a.C).expanduser().resolve() / ".orchestra" / "runs"
+    runs = sorted(base.glob("*"))[-a.n:] if base.exists() else []
+    if not runs:
+        print("no orchestra runs here")
+    for r in runs:
+        rev = sorted(r.glob("*-reviewer*.md"))
+        qa = sorted(r.glob("*-tester*.md"))
+        print(f"{r.name:<60} review={verdict(rev[-1], 'VERDICT') if rev else '-':<8} qa={verdict(qa[-1], 'QA') if qa else '-'}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="orchestra", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("task")
+    r.add_argument("-C", default=".")
+    r.add_argument("--preset", default="auto", choices=["auto", *PRESETS])
+    r.add_argument("--only")
+    r.add_argument("--skip")
+    r.add_argument("--loops", type=int, default=2)
+    r.add_argument("--force", help="role=engine,... e.g. coder=claude,reviewer=codex")
+    r.add_argument("--dry", action="store_true")
+    sub.add_parser("roles")
+    sub.add_parser("gen")
+    st = sub.add_parser("status")
+    st.add_argument("-C", default=".")
+    st.add_argument("-n", type=int, default=10)
+    a = ap.parse_args()
+    {"run": cmd_run, "roles": cmd_roles, "gen": lambda _: gen(), "status": cmd_status}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

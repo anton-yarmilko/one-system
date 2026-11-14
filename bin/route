@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""route - pick the performer for one step of a task (the conductor's tool).
+
+  route "<self-contained step description>"      -> prints the chosen performer id, e.g. or:openrouter/free
+  route --why "<step>"                            -> also prints Jev's decision id and the candidate set
+
+Candidates come from ~/.agents/state/orchestra-candidates.json (refresh: `or candidates`).
+Engines that are nearly spent are dropped first, using agents-limits:
+  codex / claude   dropped when any of their windows has < 15% left
+  paid OpenRouter  dropped when credits < $0.50;  free models dropped when 0 free requests left
+Then Jev (via OpenRouter, ~$0.00002 per decision) chooses. Run the result with:
+  ~/.agents/bin/ask.sh <id> "<prompt>"
+"""
+import json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+CANDS = f"{HOME}/.agents/state/orchestra-candidates.json"
+MIN_LEFT = 15
+
+
+def limits():
+    try:
+        out = subprocess.check_output([f"{HOME}/.local/bin/node", f"{HOME}/.agents/bin/agents-limits.mjs", "--json"],
+                                      text=True, timeout=30)
+        return json.loads(out)
+    except Exception:
+        return {}
+
+
+def usable(c, lim):
+    cid = c["id"]
+    head = lambda a: min([w["left"] for w in (a or {}).get("windows", {}).values()] or [100])
+    if cid == "codex":
+        return head(lim.get("codex")) >= MIN_LEFT
+    if cid == "claude":
+        return head(lim.get("claude")) >= MIN_LEFT
+    if cid == "local":
+        return subprocess.run([f"{HOME}/.agents/bin/llm-local", "--available"], capture_output=True).returncode == 0
+    o = lim.get("openrouter") or {}
+    if cid.startswith("or:") and cid.endswith(":free") or cid == "or:openrouter/free":
+        return (o.get("free_left") is None) or o["free_left"] > 0
+    if cid.startswith("or:"):
+        return (o.get("credits_left") is None) or o["credits_left"] >= 0.5
+    return True
+
+
+def main():
+    args = sys.argv[1:]
+    why = "--why" in args
+    args = [a for a in args if a != "--why"]
+    step = " ".join(args).strip()
+    if not step:
+        sys.exit(__doc__)
+    cands = json.load(open(CANDS))
+    lim = limits()
+    pool = [c for c in cands if usable(c, lim)]
+    dropped = [c["id"] for c in cands if c not in pool]
+    if len(pool) < 2:
+        print(pool[0]["id"] if pool else "or:openrouter/free")
+        return
+    env = dict(os.environ)
+    env["OPENROUTER_API_KEY"] = subprocess.check_output(
+        ["security", "find-generic-password", "-s", "jevrouter", "-a", "key", "-w"], text=True).strip()
+    r = subprocess.run([f"{HOME}/.local/bin/jevrouter", "route", "--provider", "openrouter",
+                        "--request", step, "--candidates", json.dumps(pool)],
+                       capture_output=True, text=True, env=env, timeout=120)
+    m = re.search(r"END status=(\S+) decision_id=(\S+) selected=(\S+)", r.stderr + r.stdout)
+    chosen = m.group(3) if m and m.group(3) != "none" else None
+    # jev answers with the candidate name; map back to the dispatchable id
+    byname = {c["name"]: c["id"] for c in pool}
+    chosen = byname.get(chosen, chosen)
+    if not chosen:
+        # Jev could not decide (or is down): the step is ambiguous, so it stays with the conductor
+        # rather than silently landing on the weakest performer.
+        who = (lim.get("conductor") or {}).get("who") or "codex"
+        chosen = who if any(c["id"] == who for c in pool) else pool[0]["id"]
+    print(chosen)
+    if why:
+        print(f"decision={m.group(2) if m else '-'} status={m.group(1) if m else 'jev-unavailable'}"
+              f" pool={len(pool)} dropped={','.join(dropped) or 'none'}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

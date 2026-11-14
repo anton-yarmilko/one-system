@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""or - OpenRouter for every agent on this machine (Codex, Claude Code, Hermes).
+
+  or ask [-m MODEL] "<prompt>"   one call; MODEL = free | auto | <openrouter id>  (default: free)
+  or ask -m MODEL -              read the prompt from stdin
+  or models [--free] [--grep X]  list models with price per 1M tokens
+  or limits [--json]             credits, key limit, free-model daily requests
+  or candidates                  rewrite ~/.agents/state/orchestra-candidates.json for jevrouter
+
+The key lives in the macOS Keychain (service "jevrouter", account "key"); it never touches a file.
+Every ask is logged to ~/.agents/state/delegation-cost.tsv with tokens and USD cost.
+"""
+import json, os, subprocess, sys, time, urllib.request, urllib.error
+
+API = "https://openrouter.ai/api/v1"
+STATE = os.path.expanduser("~/.agents/state")
+ALIASES = {"free": "openrouter/free", "auto": "openrouter/auto"}
+
+
+def key():
+    k = os.environ.get("OPENROUTER_API_KEY")
+    if k:
+        return k
+    try:
+        return subprocess.check_output(
+            ["security", "find-generic-password", "-s", "jevrouter", "-a", "key", "-w"],
+            stderr=subprocess.DEVNULL, text=True).strip()
+    except subprocess.CalledProcessError:
+        sys.exit("or: no OpenRouter key - run: jevrouter-key openrouter")
+
+
+def call(path, body=None, auth=True, timeout=300):
+    req = urllib.request.Request(API + path, data=json.dumps(body).encode() if body else None)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("HTTP-Referer", "https://localhost/agents")
+    req.add_header("X-Title", "anton-agents")
+    if auth:
+        req.add_header("Authorization", "Bearer " + key())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode(errors="replace")[:400]
+        sys.exit(f"or: HTTP {e.code} on {path}: {msg}")
+
+
+def log_cost(model, tokens, cost, prompt):
+    path = os.path.join(STATE, "delegation-cost.tsv")
+    os.makedirs(STATE, exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, "a") as f:
+        if new:
+            f.write("when\tagent\ttokens\tprompt\n")
+        p = " ".join(prompt.split())[:70]
+        f.write(f"{time.strftime('%F %T')}\tor:{model}\t{tokens} · ${cost:.4f}\t{p}\n")
+
+
+def ask(args):
+    model = "free"
+    if len(args) >= 2 and args[0] in ("-m", "--model"):
+        model, args = args[1], args[2:]
+    prompt = " ".join(args)
+    if prompt in ("", "-"):
+        prompt = sys.stdin.read()
+    if not prompt.strip():
+        sys.exit('usage: or ask [-m MODEL] "<prompt>"')
+    mid = ALIASES.get(model, model)
+    r = call("/chat/completions", {"model": mid, "messages": [{"role": "user", "content": prompt}],
+                                   "usage": {"include": True}})
+    if "error" in r:
+        sys.exit(f"or: {r['error']}")
+    print(r["choices"][0]["message"].get("content") or "")
+    u = r.get("usage") or {}
+    used = r.get("model", mid)
+    log_cost(used, u.get("total_tokens", "?"), float(u.get("cost") or 0), prompt)
+    print(f"\n[or] model={used} tokens={u.get('total_tokens','?')} cost=${float(u.get('cost') or 0):.5f}",
+          file=sys.stderr)
+
+
+def models(args):
+    free = "--free" in args
+    pat = args[args.index("--grep") + 1].lower() if "--grep" in args else ""
+    for m in call("/models", auth=False)["data"]:
+        p = m.get("pricing", {})
+        pin, pout = float(p.get("prompt") or 0) * 1e6, float(p.get("completion") or 0) * 1e6
+        if free and (pin or pout):
+            continue
+        if pat and pat not in m["id"].lower():
+            continue
+        print(f"{m['id']:<58} in ${pin:>7.2f}  out ${pout:>7.2f}  ctx {m.get('context_length') or 0:>8}")
+
+
+def limits(args):
+    k = call("/key")["data"]
+    c = call("/credits")["data"]
+    fr = k.get("free_model_daily_requests") or {}
+    out = {
+        "credits_total": c.get("total_credits"), "credits_used": c.get("total_usage"),
+        "credits_left": round((c.get("total_credits") or 0) - (c.get("total_usage") or 0), 4),
+        "key_limit": k.get("limit"), "key_left": k.get("limit_remaining"),
+        "usage_daily": k.get("usage_daily"), "usage_monthly": k.get("usage_monthly"),
+        "free_requests_used": fr.get("used"), "free_requests_limit": fr.get("limit"),
+        "free_requests_left": fr.get("remaining"), "checked_at": int(time.time()),
+    }
+    if "--json" in args:
+        print(json.dumps(out))
+        return
+    print(f"OpenRouter credits  ${out['credits_left']} left of ${out['credits_total']}  (today ${out['usage_daily']})")
+    print(f"key limit           ${out['key_left']} left of ${out['key_limit']}")
+    print(f"free models today   {out['free_requests_left']} of {out['free_requests_limit']} requests left")
+
+
+# Paid tiers worth offering the conductor: first live match per pattern wins (the list is newest-first).
+PAID = [("deepseek/deepseek-v", "cheap strong generalist and coder"),
+        ("qwen/qwen3-coder", "cheap code generation and refactors"),
+        ("google/gemini-", "flash: fast, huge context, cheap summaries and extraction"),
+        ("x-ai/grok-", "fast reasoning, current-events flavoured"),
+        ("moonshotai/kimi-k", "long agentic coding tasks")]
+SKIP_FREE = ("safety", "lyria", "omni", "lfm-")
+
+
+def candidates(args):
+    data = call("/models", auth=False)["data"]
+    cands = [
+        {"id": "codex", "name": "codex", "type": "subagent",
+         "description": "OpenAI Codex CLI on this Mac: full disk access, edits repos, runs commands and tests. ChatGPT Plus quota, ~15k tokens per call."},
+        {"id": "claude", "name": "claude", "type": "subagent",
+         "description": "Claude Code on this Mac: deep reasoning, code review, refactors, research, documents. Claude subscription quota."},
+        {"id": "hermes", "name": "hermes", "type": "subagent",
+         "description": "Hermes agent on this Mac: background jobs, cron, Apple/media/social skills; runs on OpenRouter models."},
+        {"id": "local", "name": "local-9b", "type": "model",
+         "description": "Local 9B reasoning model on this Mac (llama.cpp, 16K ctx, ~16 tok/s): free, offline, private, unlimited. Summaries, drafts, commit messages, classification, math/STEM, private data. Text only."},
+        {"id": "or:openrouter/free", "name": "openrouter-free", "type": "model",
+         "description": "Free OpenRouter model (auto-picked): drafts, summaries, classification, bulk simple text. 50 requests/day, $0."},
+        {"id": "or:openrouter/auto", "name": "openrouter-auto", "type": "model",
+         "description": "OpenRouter auto-router to the best paid model for the prompt. Costs credits; use for hard one-shot questions."},
+    ]
+    free = [m for m in data if m["id"].endswith(":free") and not any(s in m["id"] for s in SKIP_FREE)]
+    for m in sorted(free, key=lambda m: -(m.get("context_length") or 0))[:6]:
+        cands.append({"id": "or:" + m["id"], "name": m["id"].split("/")[-1], "type": "model",
+                      "description": f"Free model, {m.get('context_length')} ctx: {(m.get('description') or '').split('.')[0][:120]}"})
+    for pat, why in PAID:
+        hit = next((m for m in data if m["id"].startswith(pat) and not m["id"].endswith(":free")), None)
+        if hit:
+            p = hit["pricing"]
+            price = f"${float(p['prompt'])*1e6:.2f}/${float(p['completion'])*1e6:.2f} per 1M in/out"
+            cands.append({"id": "or:" + hit["id"], "name": hit["id"].split("/")[-1], "type": "model",
+                          "description": f"Paid ({price}): {why}."})
+    path = os.path.join(STATE, "orchestra-candidates.json")
+    with open(path, "w") as f:
+        json.dump(cands, f, indent=1)
+    print(f"{len(cands)} candidates -> {path}")
+    for c in cands:
+        print(f"  {c['id']}")
+
+
+if __name__ == "__main__":
+    cmd, rest = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
+    {"ask": ask, "models": models, "limits": limits, "candidates": candidates}.get(
+        cmd, lambda a: print(__doc__))(rest)

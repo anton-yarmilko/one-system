@@ -1,0 +1,20 @@
+# Skills NOT fanned out to the other agents — each is covered better by the
+# skill named after the arrow. The upstream files are untouched; this only
+# keeps the shared catalog from carrying two answers to the same question.
+#
+# delegation
+codex                          # -> delegate-to-agent (and self-referential inside Codex)
+claude-code                    # -> delegate-to-agent
+# testing
+test-driven-development        # -> tdd (fuller: red-green-refactor + reference files)
+# debugging
+systematic-debugging           # -> diagnose (fuller loop, same job)
+# notes
+obsidian                       # -> obsidian-vault (adds wikilinks and index notes)
+# diagrams
+architecture-diagram           # -> archify (supersedes it: validation, themes, exports)
+# writing
+humanizer                      # -> plain-language-rewriter (preserves facts and certainty)
+# skill authoring
+skill-creator                  # -> write-a-skill
+hermes-agent-skill-authoring   # -> write-a-skill
