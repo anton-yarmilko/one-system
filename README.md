@@ -84,4 +84,4 @@ location.
 
 MIT — see [LICENSE](LICENSE).
 
-Built by [Anton Yarmilko](https://www.linkedin.com/in/anton-yarmilko).
+Built by the repository owner.
