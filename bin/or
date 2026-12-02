@@ -44,15 +44,14 @@ def call(path, body=None, auth=True, timeout=300):
         sys.exit(f"or: HTTP {e.code} on {path}: {msg}")
 
 
-def log_cost(model, tokens, cost, prompt):
+def log_cost(model, tokens, cost):
     path = os.path.join(STATE, "delegation-cost.tsv")
     os.makedirs(STATE, exist_ok=True)
     new = not os.path.exists(path)
     with open(path, "a") as f:
         if new:
             f.write("when\tagent\ttokens\tprompt\n")
-        p = " ".join(prompt.split())[:70]
-        f.write(f"{time.strftime('%F %T')}\tor:{model}\t{tokens} · ${cost:.4f}\t{p}\n")
+        f.write(f"{time.strftime('%F %T')}\tor:{model}\t{tokens} · ${cost:.4f}\t\n")
 
 
 def ask(args):
@@ -72,7 +71,7 @@ def ask(args):
     print(r["choices"][0]["message"].get("content") or "")
     u = r.get("usage") or {}
     used = r.get("model", mid)
-    log_cost(used, u.get("total_tokens", "?"), float(u.get("cost") or 0), prompt)
+    log_cost(used, u.get("total_tokens", "?"), float(u.get("cost") or 0))
     print(f"\n[or] model={used} tokens={u.get('total_tokens','?')} cost=${float(u.get('cost') or 0):.5f}",
           file=sys.stderr)
 

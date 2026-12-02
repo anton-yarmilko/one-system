@@ -47,7 +47,7 @@ flowchart LR
 bin/
   agents-sync.sh       sync engine: symlinks, catalog, description lint, project matching
   agents-bootstrap.sh  one-time setup + launchd job for periodic sync
-  ask.sh               agent-to-agent delegation (codex | claude | hermes | local | or:<model>)
+  ask.sh               agent-to-agent delegation (codex | claude | claude-text | hermes | local | or:<model>)
   route                picks a performer for a step from live quota/credit state
   orchestra            runs the ordered role pipeline in the current repo
   agents-limits.mjs    local dashboard of remaining quota and recent calls
@@ -62,9 +62,9 @@ docs/AGENTS.md         the shared contract injected into every agent's instructi
 
 ## Design choices worth noting
 
-- **Delegation is treated as the most expensive operation.** A Codex round-trip costs ~15k tokens
-  whatever the question, so the contract tells agents to batch, answer locally, and never delegate
-  a lookup that `grep` can do. Every call is logged.
+- **Bounded text delegation.** `ask.sh claude-text "<prompt>"` runs a single Claude turn
+  with tools and MCP disabled. Orchestra uses this route when Claude is the scribe.
+  Claude and Codex report token and cache usage in `~/.agents/state/delegation-usage.jsonl`.
 - **Skill descriptions are budgeted.** They are injected into every session of every agent, so the
   sync lints them to 60–220 characters and reports the total.
 - **The reviewer is always a different model family than the coder**, and a `VERDICT: CHANGES`

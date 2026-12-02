@@ -2,15 +2,16 @@
 # ask.sh - hand a task to another agent on this machine and get the answer back.
 #   ask.sh codex  "<prompt>"     -> OpenAI Codex CLI (non-interactive)
 #   ask.sh claude "<prompt>"     -> Claude Code CLI (headless)
+#   ask.sh claude-text "<prompt>" -> one self-contained text task with tools disabled
 #   ask.sh hermes "<prompt>"     -> Hermes Agent (one-shot)
 #   ask.sh local  "<prompt>"     -> local 9B model on llama.cpp (free, offline, text only)
 #   ask.sh doctor                -> report which agents are reachable
-# Every call is appended to ~/.agents/state/delegation.log.
+# Claude and Codex usage is recorded in ~/.agents/state/delegation-usage.jsonl.
 set -uo pipefail
 
 STATE="$HOME/.agents/state"
 mkdir -p "$STATE"
-DLOG="$STATE/delegation.log"
+USAGE_HELPER="$(dirname "$0")/delegation_usage.py"
 
 # codex ships inside the ChatGPT app; the npm copy is the fallback
 # The app has moved its CLI between releases, and a stale copy cannot run the account's current
@@ -29,10 +30,8 @@ done
 CLAUDE_BIN="$(command -v claude 2>/dev/null)"
 HERMES_BIN="$(command -v hermes 2>/dev/null)"
 
-# Reachability without spending anything: a live "say OK" round-trip bills the
-# provider quota (~15k tokens on Codex), which is far too expensive for a health
-# check. Presence + credentials answer the question for free. Pass --live only
-# when you genuinely need to prove the model responds.
+# The default reachability check only checks binaries and authentication.
+# Use --live when a model response is needed.
 doctor() {
   live=""; [ "${1:-}" = "--live" ] && live=1
   printf '%-8s %-58s %s\n' AGENT BINARY STATUS
@@ -45,8 +44,7 @@ doctor() {
   else printf '%-8s %-58s %s\n' codex - "not installed"; fi
 
   if [ -n "$CLAUDE_BIN" ]; then
-    if security find-generic-password -s "Claude Code-credentials" >/dev/null 2>&1 \
-       || [ -s "$HOME/.claude/.credentials.json" ]; then st="ready (logged in)"
+    if "$CLAUDE_BIN" auth status >/dev/null 2>&1; then st="ready (logged in)"
     else st="NOT LOGGED IN - run: claude  then  /login"; fi
     [ -n "$live" ] && { case "$("$CLAUDE_BIN" -p "say OK" </dev/null 2>&1 | tail -3)" in
         *OK*) st="reachable (live)" ;; *login*|*Not\ logged*) st="NOT LOGGED IN" ;; *) st="FAILS (live)" ;; esac; }
@@ -83,32 +81,15 @@ case "$TARGET" in
   doctor|"") doctor "${1:-}"; exit 0 ;;
 esac
 PROMPT="${*:-}"
-[ -n "$PROMPT" ] || { echo "usage: ask.sh <codex|claude|hermes> \"<prompt>\"" >&2; exit 2; }
+[ -n "$PROMPT" ] || { echo "usage: ask.sh <codex|claude|claude-text|hermes> \"<prompt>\"" >&2; exit 2; }
 
 # the receiving agent shares the same contract, so point it at the bus
 PREAMBLE="You are being called by another agent on Anton's machine. The shared contract is in ~/.agents/AGENTS.md and the skill catalog in ~/.agents/state/SKILLS.md. Answer the task directly and end with a one-line summary of what you changed, if anything."
 
-printf '\n=== %s -> %s\n%s\n' "$(date '+%F %T')" "$TARGET" "$PROMPT" >>"$DLOG"
-
-# Delegation is the most expensive operation in this system: a Codex round-trip
-# bills ~15k tokens against the ChatGPT quota, a Claude one against its own.
-# Record it so the cost is visible instead of invisible.
-COST="$STATE/delegation-cost.tsv"
-[ -f "$COST" ] || printf 'when\tagent\ttokens\tprompt\n' >"$COST"
-record_cost() {   # reads the captured output on stdin path $1
-  local n
-  n="$(grep -A1 -m1 'tokens used' "$1" 2>/dev/null | tail -1 | tr -d ' ')"
-  printf '%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "$TARGET" "${n:-?}" \
-    "$(printf '%s' "$PROMPT" | head -c 70 | tr '\n\t' '  ')" >>"$COST"
-}
-TMPOUT="$(mktemp)"
-trap 'rm -f "$TMPOUT"' EXIT
-
 case "$TARGET" in
   codex|codex@*)
     [ -n "$CODEX_BIN" ] || { echo "codex CLI not found" >&2; exit 1; }
-    # codex@<openrouter-model> runs the full Codex agent on OpenRouter credits instead of the
-    # ChatGPT quota. Heavy: ~450k tokens of context per call. Use when the ChatGPT quota is low.
+    # A codex@ target uses OpenRouter credits.
     CARGS=()
     if [ "${TARGET#codex@}" != "$TARGET" ]; then
       OPENROUTER_API_KEY="$(security find-generic-password -s jevrouter -a key -w 2>/dev/null)"; export OPENROUTER_API_KEY
@@ -118,32 +99,32 @@ case "$TARGET" in
     [ -n "${ASK_CODEX_SANDBOX:-}" ] && CARGS+=(-s "$ASK_CODEX_SANDBOX")
     [ -n "${ASK_CODEX_LAST:-}" ] && CARGS+=(-o "$ASK_CODEX_LAST")
     [ -n "${ASK_CODEX_EFFORT:-}" ] && CARGS+=(-c "model_reasoning_effort=\"$ASK_CODEX_EFFORT\"")
-    "$CODEX_BIN" exec --skip-git-repo-check ${CARGS[@]+"${CARGS[@]}"} "$PREAMBLE
+    exec python3 "$USAGE_HELPER" codex "$TARGET" agent "$CODEX_BIN" exec --json --skip-git-repo-check ${CARGS[@]+"${CARGS[@]}"} -- "$PREAMBLE
 
-$PROMPT" </dev/null 2>&1 | tee -a "$DLOG" | tee "$TMPOUT"
-    record_cost "$TMPOUT"
+$PROMPT"
     ;;
-  claude|claude@*)
+  claude|claude@*|claude-text)
     [ -n "$CLAUDE_BIN" ] || { echo "claude CLI not found" >&2; exit 1; }
     # claude@<openrouter-model> runs Claude Code through OpenRouter's Anthropic-compatible
     # endpoint on OpenRouter credits; plain claude uses the subscription.
     LARGS=()
-    if [ "${TARGET#claude@}" != "$TARGET" ]; then
+    if [[ "$TARGET" == claude@* ]]; then
       export ANTHROPIC_BASE_URL="https://openrouter.ai/api" ANTHROPIC_API_KEY=""
       ANTHROPIC_AUTH_TOKEN="$(security find-generic-password -s jevrouter -a key -w 2>/dev/null)"; export ANTHROPIC_AUTH_TOKEN
       LARGS=(--model "${TARGET#claude@}")
     fi
     # orchestra hooks: permission mode and model per role
     [ -n "${ASK_CLAUDE_MODE:-}" ] && LARGS+=(--permission-mode "$ASK_CLAUDE_MODE")
-    [ -n "${ASK_CLAUDE_MODEL:-}" ] && [ "${TARGET#claude@}" = "$TARGET" ] && LARGS+=(--model "$ASK_CLAUDE_MODEL")
-    "$CLAUDE_BIN" -p ${LARGS[@]+"${LARGS[@]}"} "$PREAMBLE
-
-$PROMPT" </dev/null 2>&1 | tee -a "$DLOG" | tee "$TMPOUT"
-    # An expired login prints one line and exits; say so loudly so the conductor reroutes.
-    if grep -qiE "Failed to authenticate|OAuth session expired|Not logged in" "$TMPOUT"; then
-      echo "ask.sh: Claude Code is NOT LOGGED IN on this Mac - Anton must run: claude  then  /login. Reroute this step." >&2
-      exit 3
+    [ -n "${ASK_CLAUDE_MODEL:-}" ] && [[ "$TARGET" != claude@* ]] && LARGS+=(--model "$ASK_CLAUDE_MODEL")
+    if [ "$TARGET" = claude-text ]; then
+      exec python3 "$USAGE_HELPER" claude "$TARGET" text "$CLAUDE_BIN" -p ${LARGS[@]+"${LARGS[@]}"} \
+        --output-format json --tools '' --strict-mcp-config --disable-slash-commands \
+        --no-session-persistence --effort low --max-turns 1 -- "$PROMPT"
     fi
+    exec python3 "$USAGE_HELPER" claude "$TARGET" agent "$CLAUDE_BIN" -p ${LARGS[@]+"${LARGS[@]}"} \
+      --output-format json -- "$PREAMBLE
+
+$PROMPT"
     ;;
   hermes|hermes@*)
     [ -n "$HERMES_BIN" ] || { echo "hermes CLI not found" >&2; exit 1; }
@@ -155,7 +136,7 @@ $PROMPT" </dev/null 2>&1 | tee -a "$DLOG" | tee "$TMPOUT"
     fi
     "$HERMES_BIN" ${HARGS[@]+"${HARGS[@]}"} -z "$PREAMBLE
 
-$PROMPT" </dev/null 2>&1 | tee -a "$DLOG"
+$PROMPT" </dev/null
     ;;
   gemini|gemini@*)
     # Gemini CLI on the free Google-account tier (sign in once by running: gemini).
@@ -170,23 +151,26 @@ $PROMPT" </dev/null 2>&1 | tee -a "$DLOG"
     [ -n "$GEMINI_API_KEY" ] && export GEMINI_DEFAULT_AUTH_TYPE=gemini-api-key
     GARGS=(--skip-trust --approval-mode "${ASK_GEMINI_MODE:-yolo}")
     [ "${TARGET#gemini@}" != "$TARGET" ] && GARGS+=(-m "${TARGET#gemini@}")
+    TMPOUT="$(mktemp)" || exit 1
+    trap 'rm -f "$TMPOUT"' EXIT
     "$GEMINI_BIN" ${GARGS[@]+"${GARGS[@]}"} -p "$PREAMBLE
 
-$PROMPT" </dev/null 2>&1 | tee -a "$DLOG" | tee "$TMPOUT"
-    if grep -qiE "login required|Please set an Auth method|Error authenticating|IneligibleTierError|API key not valid" "$TMPOUT"; then
-      echo "ask.sh: Gemini CLI is not signed in - Anton must run: gemini  (Login with Google). Reroute this step." >&2
+$PROMPT" </dev/null 2>&1 | tee "$TMPOUT"
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -ne 0 ] && grep -qiE "login required|Please set an Auth method|Error authenticating|IneligibleTierError|API key not valid" "$TMPOUT"; then
+      echo "ask.sh: Gemini CLI is not signed in. Reroute this step." >&2
       exit 3
     fi
+    exit "$rc"
     ;;
   local)
     # the local llama.cpp model (DeepSeek-V4-Pro-Qwen3.5-9B heretic): no tools, no files - text in,
     # text out. Free, offline, private, no quota. Starts the server on demand. Logs its own tokens.
-    "$HOME/.agents/bin/llm-local" ask "$PROMPT" 2>&1 | tee -a "$DLOG"
-    exit "${PIPESTATUS[0]}"
+    exec "$HOME/.agents/bin/llm-local" ask "$PROMPT"
     ;;
   or:*)
     # a bare OpenRouter model: no tools, no files - text in, text out. Logged with real USD cost.
-    "$HOME/.agents/bin/or" ask -m "${TARGET#or:}" "$PROMPT" 2>&1 | tee -a "$DLOG"
+    exec "$HOME/.agents/bin/or" ask -m "${TARGET#or:}" "$PROMPT"
     ;;
-  *) echo "unknown agent: $TARGET (use codex, claude, gemini, hermes, local, hermes@<model> or or:<model>)" >&2; exit 2 ;;
+  *) echo "unknown agent: $TARGET (use codex, claude, claude-text, gemini, hermes, local, hermes@<model> or or:<model>)" >&2; exit 2 ;;
 esac

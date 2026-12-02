@@ -41,17 +41,17 @@ All three run on this machine and can call each other non-interactively:
 
     ~/.agents/bin/ask.sh doctor              # who is reachable right now
     ~/.agents/bin/ask.sh <codex|claude|hermes> "<self-contained prompt>"
+    ~/.agents/bin/ask.sh claude-text "<text-only prompt>"
 
 Delegate when the other agent has a capability you lack, not to avoid work. The receiving agent
 has no memory of your session, so the prompt must carry the paths, the constraint and the
 definition of done. Two hops maximum. Full protocol: the `delegate-to-agent` skill.
 
-**A delegation is the most expensive thing in this system** — a Codex round-trip bills roughly
-15k tokens against the ChatGPT quota, whatever the question. One careless delegation costs more
-than a week of every other saving here, and repeated ones exhaust the daily quota outright. So:
-answer it yourself if you can, batch several questions into one call rather than several, and
-never delegate a lookup you could do with grep. Each call is logged with its token count in
-`~/.agents/state/delegation-cost.tsv`; `ask.sh doctor` shows the last five.
+Batch related questions and run deterministic searches locally. Use `claude-text` for
+self-contained text tasks. It uses one turn with tools and MCP disabled. Claude and
+Codex write token counts, cache breakdown, duration and exit code to
+`~/.agents/state/delegation-usage.jsonl`. The usage log contains metadata only.
+`ask.sh doctor` reads the compatible recent-cost TSV.
 
 Nothing outside this machine can call in. There is no inbound path from the ChatGPT or Claude
 web apps into a local agent — the bridge is local CLI to local CLI, always outbound.

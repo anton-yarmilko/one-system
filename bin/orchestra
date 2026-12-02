@@ -18,8 +18,10 @@ The reviewer is always a different engine family than the coder. A CHANGES verdi
 coder back with the findings (default 2 loops). Every stage writes
 <repo>/.orchestra/runs/<run-id>/NN-<role>.md; the folder is git-excluded.
 """
-import argparse, datetime, json, os, re, shutil, subprocess, sys
+import argparse, datetime, json, os, re, shutil, signal, subprocess, sys, uuid
 from pathlib import Path
+
+from orchestra_context import build_prompt, family, sh
 
 HOME = Path.home()
 ROOT = HOME / ".agents"
@@ -76,11 +78,6 @@ def limits():
         except Exception:
             _LIM = {}
     return _LIM
-
-
-def family(engine):
-    """codex@x -> codex, or:a/b -> or, claude -> claude"""
-    return engine.split("@")[0].split(":")[0]
 
 
 def window_left(agent):
@@ -194,10 +191,6 @@ def cmd_roles(_):
 
 
 # ---------- run ----------
-def sh(args, cwd, **kw):
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, **kw)
-
-
 def git_state(repo):
     r = sh(["git", "status", "--porcelain"], repo)
     return r.stdout if r.returncode == 0 else None
@@ -220,46 +213,6 @@ def choose_stages(task, preset, only, skip):
     return [s for s in stages if s not in skip]
 
 
-def build_prompt(role, task, repo, inputs, engine, extra=""):
-    head = (f"# ORCHESTRA STAGE: {role['name'].upper()}\n\n{role['body']}\n\n"
-            f"## Task (from Anton)\n{task}\n\n## Repository\n{repo}\n")
-    if extra:
-        head += f"\n## Note from the conductor\n{extra}\n"
-    if family(engine) in ("or", "local"):   # bare model, no file access: inline what came before
-        small = family(engine) == "local"   # 16K-token window: keep the inlined context tight
-        parts, budget = [], (10000 if small else 24000)
-        for p in reversed(inputs):
-            txt = Path(p).read_text(encoding="utf-8", errors="ignore")[-(4000 if small else 8000):]
-            if budget - len(txt) < 0:
-                break
-            budget -= len(txt)
-            parts.insert(0, f"### {Path(p).name}\n{txt}")
-        if parts:
-            head += "\n## Earlier stages\n" + "\n\n".join(parts) + "\n"
-        diff = repo_diff(repo, 12000 if small else 20000)
-        if diff:
-            head += ("\n## Current changes in the repo (you cannot open files - this IS the code to judge)\n"
-                     "You have NO shell: never claim you ran a command or show invented output. Where a step "
-                     "says run something, write the command for a human to run instead.\n"
-                     f"```diff\n{diff}\n```\n")
-    elif inputs:
-        head += "\n## Earlier stages - read these files first\n" + "\n".join(f"- {p}" for p in inputs) + "\n"
-    head += ("\n## Output\nYour FINAL message is saved verbatim as this stage's report and handed to the next "
-             "stage. Make it the report itself, in the shape described above - no preamble.\n")
-    return head
-
-
-def repo_diff(repo, limit=20000):
-    d = sh(["git", "diff", "HEAD"], repo).stdout
-    for f in sh(["git", "ls-files", "--others", "--exclude-standard"], repo).stdout.split():
-        try:
-            body = (Path(repo) / f).read_text(encoding="utf-8")[:4000]
-        except Exception:
-            continue
-        d += f"\n--- /dev/null\n+++ b/{f} (new file)\n" + "".join("+" + l + "\n" for l in body.splitlines())
-    return d[:limit]
-
-
 def engine_env(role, engine, last_file):
     env = dict(os.environ)
     fam = family(engine)
@@ -272,6 +225,8 @@ def engine_env(role, engine, last_file):
         env["ASK_CLAUDE_MODE"] = "bypassPermissions"
         if "@" not in engine:
             env["ASK_CLAUDE_MODEL"] = role.get("claude_model", "sonnet")
+    elif engine == "claude-text":
+        env["ASK_CLAUDE_MODEL"] = role.get("claude_model", "sonnet")
     elif fam == "gemini":
         env["ASK_GEMINI_MODE"] = "yolo"
     return env
@@ -291,15 +246,27 @@ def play(role, task, repo, run_dir, n, inputs, log, avoid_family=None, forced=No
         log(f"  {role['name']:<12} -> {engine}  ({why})")
         last = run_dir / f".{n:02d}-{role['name']}{tag}.last"
         before = git_state(repo) if role["readonly"] else None
-        prompt = build_prompt(role, task, repo, inputs, engine, extra)
-        (run_dir / f".{n:02d}-{role['name']}{tag}.prompt").write_text(prompt, encoding="utf-8")
-        try:
-            p = subprocess.run([str(ASK), engine, prompt], cwd=repo, env=engine_env(role, engine, last),
-                               capture_output=True, text=True, timeout=60 * 60)
-            rc, stdout = p.returncode, p.stdout
-        except subprocess.TimeoutExpired:
-            rc, stdout = 124, ""
-        report = last.read_text(encoding="utf-8", errors="ignore").strip() if last.exists() else ""
+        target = "claude-text" if engine == "claude" and role["name"] == "scribe" else engine
+        prompt = build_prompt(role, task, repo, inputs, target, extra)
+        if os.getenv("ORCHESTRA_LOG_PROMPTS") == "1":
+            (run_dir / f".{n:02d}-{role['name']}{tag}.prompt").write_text(prompt, encoding="utf-8")
+        last.unlink(missing_ok=True)
+        env = engine_env(role, target, last)
+        env["ASK_ORCHESTRA_RUN"] = run_dir.name
+        env["ASK_ORCHESTRA_STAGE"] = f"{n:02d}-{role['name']}{tag}"
+        with subprocess.Popen([str(ASK), target, prompt], cwd=repo, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=60 * 60)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
+                rc, stdout = 124, ""
+        report = last.read_text(encoding="utf-8", errors="ignore").strip() if rc == 0 and last.exists() else ""
         report = report or "\n".join(l for l in stdout.splitlines() if not l.startswith("[or] ")).strip()
         if rc == 0 and len(report) > 40:
             if before is not None and git_state(repo) != before:
@@ -339,10 +306,9 @@ def cmd_run(a):
             print(f"  {s:<12} {e or 'NONE'}  ({why})")
         return
 
-    slug = re.sub(r"[^a-z0-9]+", "-", task.lower())[:40].strip("-") or "task"
-    run_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + slug
+    run_id = f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}"
     run_dir = repo / ".orchestra" / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True)
     excl = repo / ".git" / "info" / "exclude"
     if excl.parent.is_dir() and ".orchestra/" not in (excl.read_text() if excl.exists() else ""):
         with excl.open("a") as f:

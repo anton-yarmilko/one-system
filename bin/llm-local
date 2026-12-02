@@ -50,15 +50,14 @@ def stop():
     print("stopped")
 
 
-def log_cost(tokens, prompt):
+def log_cost(tokens):
     path = f"{STATE}/delegation-cost.tsv"
     os.makedirs(STATE, exist_ok=True)
     new = not os.path.exists(path)
     with open(path, "a") as f:
         if new:
             f.write("when\tagent\ttokens\tprompt\n")
-        p = re.sub(r"[\t\n]", " ", prompt)[:70]
-        f.write(f"{time.strftime('%F %T')}\tlocal\t{tokens}\t{p}\n")
+        f.write(f"{time.strftime('%F %T')}\tlocal\t{tokens}\t\n")
 
 
 def ask(prompt, system=None, max_tokens=4096):
@@ -71,7 +70,7 @@ def ask(prompt, system=None, max_tokens=4096):
         d = json.load(r)
     msg = d["choices"][0]["message"]
     text = re.sub(r"<think>.*?</think>\s*", "", msg.get("content") or "", flags=re.S).strip()
-    log_cost((d.get("usage") or {}).get("total_tokens", "?"), prompt)
+    log_cost((d.get("usage") or {}).get("total_tokens", "?"))
     if not text:
         sys.exit("llm-local: empty answer (ran out of tokens while thinking? raise --max)")
     print(text)
