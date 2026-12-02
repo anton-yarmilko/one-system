@@ -65,11 +65,19 @@ def build_prompt(role, task, repo, inputs, engine, extra=""):
 
 
 def repo_diff(repo, limit=20000):
-    d = sh(["git", "diff", "HEAD"], repo).stdout
-    for f in sh(["git", "ls-files", "--others", "--exclude-standard"], repo).stdout.split():
-        try:
-            body = (Path(repo) / f).read_text(encoding="utf-8")[:4000]
-        except Exception:
+    paths = ("--", ".", ":(exclude,top).orchestra")
+    d = sh(["git", "diff", "HEAD", *paths], repo).stdout
+    untracked = sh(["git", "ls-files", "-z", "--others", "--exclude-standard", *paths], repo)
+    for name in untracked.stdout.rstrip("\0").split("\0"):
+        if len(d) >= limit:
+            break
+        path = Path(repo) / name
+        if not path.is_file() or path.is_symlink():
             continue
-        d += f"\n--- /dev/null\n+++ b/{f} (new file)\n" + "".join("+" + l + "\n" for l in body.splitlines())
+        try:
+            with path.open(encoding="utf-8") as source:
+                body = source.read(4000)
+        except (OSError, UnicodeError):
+            continue
+        d += f"\n--- /dev/null\n+++ b/{name} (new file)\n" + "".join("+" + line + "\n" for line in body.splitlines())
     return d[:limit]

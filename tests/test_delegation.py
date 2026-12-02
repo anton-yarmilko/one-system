@@ -35,9 +35,10 @@ if Path(sys.argv[0]).name == "codex":
         print(json.dumps({"type": "turn.failed", "error": {"message": "engine failed"}}))
         sys.exit(7)
     print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex verified"}}))
-    print(json.dumps({"type": "turn.completed", "usage": {
-        "input_tokens": 80, "cached_input_tokens": 30, "output_tokens": 10
-    }}))
+    done = {"type": "turn.completed"}
+    if not os.getenv("TEST_CODEX_NO_USAGE"):
+        done["usage"] = {"input_tokens": 80, "cached_input_tokens": 30, "output_tokens": 10}
+    print(json.dumps(done))
     sys.exit(0)
 assert args[args.index("--output-format") + 1] == "json"
 if os.getenv("TEST_CLAUDE_AUTH_FAIL"):
@@ -104,6 +105,14 @@ class DelegationTest(unittest.TestCase):
         self.assertEqual((row["input_tokens"], row["cache_read_input_tokens"], row["total_tokens"]),
                          (80, 30, 90))
 
+    def test_codex_success_does_not_require_usage(self):
+        result = self.ask("codex", TEST_CODEX_NO_USAGE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Codex verified\n")
+        [row] = self.records()
+        self.assertEqual(row["exit_code"], 0)
+        self.assertIsNone(row["total_tokens"])
+
     def test_failures_have_nonzero_exit_and_unknown_usage(self):
         codex = self.ask("codex", TEST_FAIL_CODEX="1")
         claude = self.ask("claude", TEST_CLAUDE_AUTH_FAIL="1")
@@ -145,6 +154,44 @@ class DelegationTest(unittest.TestCase):
         self.assertIn("VERDICT: PASS", text)
         self.assertIn("[… excerpt …]", text)
         self.assertLess(len(text), 1800)
+
+    def test_linked_worktree_ignores_orchestra_output(self):
+        repo = self.home / "repo"
+        checkout = self.home / "checkout"
+        self.git(self.home, "init", "-q", str(repo))
+        self.git(repo, "commit", "--allow-empty", "-qm", "fixture")
+        self.git(repo, "worktree", "add", "-q", "--detach", str(checkout))
+        (checkout / ".orchestra").mkdir()
+        (checkout / ".orchestra/run.log").write_text("INTERNAL_RUN_OUTPUT")
+        functions = orchestra_functions()
+        prompt = functions["build_prompt"]
+        self.assertNotIn("INTERNAL_RUN_OUTPUT", prompt(
+            {"name": "reviewer", "body": "fixture"}, "fixture", checkout, [], "local",
+        ))
+        functions["ignore_run_artifacts"](checkout)
+        self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
+
+    def test_diff_skips_symlink_targets_and_keeps_paths_with_spaces(self):
+        self.git(self.home, "init", "-q")
+        self.git(self.home, "commit", "--allow-empty", "-qm", "fixture")
+        repo = self.home / "repo"
+        self.git(self.home, "worktree", "add", "-q", "--detach", str(repo))
+        outside = self.home / "outside.txt"
+        outside.write_text("OUTSIDE_DATA")
+        (repo / "linked.txt").symlink_to(outside)
+        (repo / "with spaces.txt").write_text("INSIDE_CHANGE")
+        prompt = orchestra_functions()["build_prompt"]
+        text = prompt({"name": "reviewer", "body": "fixture"}, "fixture", repo, [], "local")
+        self.assertNotIn("OUTSIDE_DATA", text)
+        self.assertIn("INSIDE_CHANGE", text)
+
+    def git(self, repo, *args):
+        result = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=fixture",
+             "-c", "user.email=fixture@example.invalid", *args],
+            capture_output=True, text=True, check=True,
+        )
+        return result.stdout
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ def number(value):
 
 
 def codex_result(stdout):
-    reply, usage, model, errors = "", None, None, []
-    failed = False
+    reply, usage, model, errors = "", {}, None, []
+    completed, failed = False, False
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
@@ -35,8 +35,10 @@ def codex_result(stdout):
         if not isinstance(event, dict):
             continue
         model = event.get("model") or model
-        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
-            usage = event["usage"]
+        if event.get("type") == "turn.completed":
+            completed = True
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
         elif event.get("type") == "turn.failed":
             failed = True
             error = event.get("error") or {}
@@ -47,7 +49,7 @@ def codex_result(stdout):
             item = event.get("item") or {}
             if item.get("type") == "agent_message":
                 reply = item.get("text", "")
-    return reply, usage or {}, model, failed or usage is None, "\n".join(errors)
+    return reply, usage, model, failed or not completed, "\n".join(errors)
 
 
 def claude_result(stdout):
